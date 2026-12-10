@@ -17,10 +17,10 @@ once as it is, once with the observer's estimate subtracted from the torque of j
 script prints the RMS tracking error of joint 3 in both runs and how far the estimate is
 from the true disturbance, and plots them.
 
-The observer is the part to write: `Ndob.update` below returns zeros until you do, so both
-runs are the same at first. `--reference` runs the finished MomentumObserver of
-src/robot_teaching/observer.py in its place, to compare yours against;
-docs/disturbance_observer.md has the derivation.
+The observer is `Ndob` below, written by hand: the constant-gain form of Mohammadi et al.
+(2012), `Y = (ζ/2 + β σ) I` and `L(q) = Y M̂(q)⁻¹`, with the convergence rate β in `BETA`.
+`--reference` runs the finished MomentumObserver of src/robot_teaching/observer.py in its
+place, to compare it against; docs/disturbance_observer.md has the derivation.
 
     uv run python analysis/ndob_arm_playground.py                  # the numbers only
     uv run --with matplotlib python analysis/ndob_arm_playground.py                      # and a window with the plots
@@ -29,8 +29,10 @@ docs/disturbance_observer.md has the derivation.
     uv run python analysis/ndob_arm_playground.py --reference      # the repository's observer
     uv run python analysis/ndob_arm_playground.py --noise-q 1e-4 --noise-qd 0.02 --noise-tau 0.05   # noisy measurements
 
-The ripple is at `RIPPLE_CYCLES × joint speed` Hz in time and the observer should be a
-low-pass filter with a corner at `gain / 2π` Hz: try speeds and gains on both sides of it.
+The ripple is at `RIPPLE_CYCLES × joint speed` Hz in time and the observer is a low-pass
+filter: try speeds and bandwidths on both sides of it. The bandwidth of `Ndob` follows from
+`BETA` and moves with the pose; `--gain` sets the corner of the MomentumObserver only
+(`gain / 2π` Hz, with `--reference`).
 """
 
 from __future__ import annotations
@@ -220,7 +222,7 @@ def rms(x: np.ndarray) -> float:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--speed", type=float, default=0.5, help="playback speed scale, 0..1 (the pendant starts at 0.5)")
-    parser.add_argument("--gain", type=float, default=50.0, help="observer gain l, 1/s")
+    parser.add_argument("--gain", type=float, default=50.0, help="gain of the MomentumObserver, 1/s (--reference); Ndob uses BETA instead")
     parser.add_argument("--laps", type=int, default=3, help="times the program is played")
     parser.add_argument("--reference", action="store_true",
                         help="run the repository's MomentumObserver instead of the Ndob of this file")
@@ -260,8 +262,9 @@ def main() -> None:
     peak = args.speed * float(np.max(np.abs(traj.qd[:, JOINT])))
     print(f"{name}: kp {kp[JOINT]:g} N·m/rad, kd {kd[JOINT]:g} N·m·s/rad; stroke {stroke:.3f} rad, "
           f"{traj.duration / args.speed:.2f} s per lap, peak {peak:.2f} rad/s")
-    print(f"ripple up to {RIPPLE_CYCLES * peak:.1f} Hz, observer corner at {args.gain / (2.0 * np.pi):.1f} Hz"
-          f"{' (MomentumObserver)' if args.reference else ''}")
+    print(f"ripple up to {RIPPLE_CYCLES * peak:.1f} Hz, "
+          + (f"observer corner at {args.gain / (2.0 * np.pi):.1f} Hz (MomentumObserver)" if args.reference
+             else f"Ndob with β = {BETA:g} 1/s"))
     if any(noise):
         print(f"measurement noise (std): q {noise[0]:g} rad, q̇ {noise[1]:g} rad/s, τ {noise[2]:g} N·m")
     settled = runs["observer off"]["t"] >= 0.5             # skip the start-up transient
