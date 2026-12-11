@@ -129,12 +129,18 @@ class ObserverConfig:
     in hold and playback (never in free drive, where it would fight the hand), clipped to
     ``±max_torque``.
 
-    ``bandwidth`` is the corner frequency of the estimate in Hz (scalar or per joint): higher
-    rejects faster and passes more velocity noise. ``torque`` chooses what the observer takes
+    ``type`` chooses the observer: ``momentum``, the generalized momentum observer, whose
+    ``bandwidth`` is the corner frequency of the estimate in Hz (scalar or per joint), or
+    ``ndob``, the nonlinear disturbance observer of Mohammadi et al. with its gain taken at
+    the current pose (:class:`~robot_teaching.observer.LocalGainObserver`), whose ``beta`` is
+    the slowest convergence rate in rad/s. Either way, higher rejects faster and passes more
+    velocity noise; each observer reads its own parameter only. ``torque`` chooses what the observer takes
     as the applied torque: ``measured``, the motors' report (the commanded value where a motor
     reports none), or ``commanded``, the MIT law evaluated on the host at the previous tick.
     """
-    bandwidth: Any = 2.0          # Hz, scalar or one value per joint
+    type: str = "momentum"        # momentum | ndob
+    bandwidth: Any = 2.0          # Hz, scalar or one value per joint (momentum)
+    beta: float = 25.0            # rad/s, slowest convergence rate (ndob)
     max_torque: float = 2.0       # N·m, clip of the compensation per joint
     torque: str = "measured"      # measured | commanded
 

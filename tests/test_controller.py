@@ -6,6 +6,7 @@ import pytest
 from robot_teaching.backend.sim import SimBackend
 from robot_teaching.config import resolve_vector
 from robot_teaching.controller import Mode, TeachController, TraceBuffer
+from robot_teaching.observer import LocalGainObserver, MomentumObserver
 from robot_teaching.planning import plan_program
 from robot_teaching.program import Program, TaughtPoint
 
@@ -582,8 +583,52 @@ def test_observer_compensation_is_clipped(cfg, model):
     s = settle(sim, ctl, 1500)
     assert np.max(np.abs(s.tau_d)) > 0.5, "the disturbance is larger than the clip"
     assert np.max(np.abs(s.tau_o)) == pytest.approx(0.2)
-    assert ctl.gains()["observer"] == {"bandwidth": resolve_vector(cfg.observer.bandwidth, 6, "bandwidth").tolist(),
+    assert ctl.gains()["observer"] == {"type": "momentum", "beta": cfg.observer.beta,
+                                       "bandwidth": resolve_vector(cfg.observer.bandwidth, 6, "bandwidth").tolist(),
                                        "max_torque": 0.2, "torque": cfg.observer.torque}
+    ctl.shutdown()
+
+
+def test_ndob_observer_is_chosen_in_the_config_and_cuts_playback_error(cfg, model):
+    sim, ctl = _observer_rig(cfg, model)
+    err_off, _, _ = _playback_error(sim, ctl, cfg)
+    ctl.shutdown()
+    on = _with_observer(cfg, type="ndob", beta=20.0)
+    sim, ctl = _observer_rig(on, model)
+    assert isinstance(ctl._observer, LocalGainObserver) and ctl._observer.beta == 20.0
+    assert ctl.gains()["observer"]["type"] == "ndob" and ctl.gains()["observer"]["beta"] == 20.0
+    err_on, tau_o, tau_d = _playback_error(sim, ctl, on)
+    ctl.shutdown()
+    assert np.max(err_on) < 0.6 * np.max(err_off), (err_off, err_on)
+    assert np.all(err_on <= err_off + 5e-4), (err_off, err_on)
+    assert np.allclose(tau_o, tau_d)
+
+
+def test_reload_changes_the_observer_and_keeps_its_estimate(cfg, model):
+    on = _with_observer(cfg)
+    sim, ctl = _observer_rig(on, model, gravity_scale=1.1)
+    s = settle(sim, ctl, 1500)
+    before = s.tau_d.copy()
+    assert np.max(np.abs(before)) > 0.5 and isinstance(ctl._observer, MomentumObserver)
+    ok, msg = ctl.reload_gains(_with_observer(cfg, type="ndob", beta=30.0))
+    assert ok and "ndob observer beta 30 rad/s" in msg
+    assert isinstance(ctl._observer, LocalGainObserver)
+    s = settle(sim, ctl, 1)
+    assert np.allclose(s.tau_d, before, atol=0.02), "the new observer carries on from the estimate, no step in the torque"
+    s = settle(sim, ctl, 1000)
+    # The joints with a gravity error keep their estimate. The others have none, and with little
+    # inertia behind them this observer's poles there are far above the loop rate: its estimate
+    # of their Coulomb friction (0.3 N·m in the simulator) moves about inside that band.
+    assert np.allclose(s.tau_d[1:4], before[1:4], atol=0.02) and np.all(np.abs(s.tau_d) < 0.7)
+    assert np.allclose(s.tau_o, -s.tau_d)
+    ok, msg = ctl.reload_gains(_with_observer(cfg, type="ndob", beta=10.0))
+    assert ok and ctl._observer.beta == 10.0 and np.allclose(settle(sim, ctl, 1).tau_d[1:4], before[1:4], atol=0.02)
+    ok, msg = ctl.reload_gains(_with_observer(cfg, type="luenberger"))
+    assert not ok and "observer.type" in msg and ctl._observer.beta == 10.0, "a bad value changes nothing"
+    ok, msg = ctl.reload_gains(_with_observer(cfg, type="ndob", beta=0.0))
+    assert not ok and "observer.beta" in msg
+    ok, msg = ctl.reload_gains(on)
+    assert ok and "momentum observer" in msg and isinstance(ctl._observer, MomentumObserver)
     ctl.shutdown()
 
 
@@ -630,7 +675,8 @@ def test_reload_gains_updates_the_observer(cfg, model):
     settle(sim, ctl, 100)
     ok, msg = ctl.reload_gains(_with_observer(cfg, on=False, bandwidth=[1, 2, 3, 4, 5, 6], max_torque=1.0, torque="commanded"))
     assert ok and "observer [1 2 3 4 5 6] Hz, ±1 N·m, commanded torque" in msg, msg
-    assert ctl.gains()["observer"] == {"bandwidth": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], "max_torque": 1.0, "torque": "commanded"}
+    assert ctl.gains()["observer"] == {"type": "momentum", "beta": cfg.observer.beta,
+                                       "bandwidth": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], "max_torque": 1.0, "torque": "commanded"}
     assert np.allclose(ctl._observer.k, 2 * np.pi * np.arange(1, 7))
     for bad in ({"torque": "guessed"}, {"bandwidth": 0.0}, {"max_torque": -1.0}):
         ok, msg = ctl.reload_gains(_with_observer(cfg, **bad))

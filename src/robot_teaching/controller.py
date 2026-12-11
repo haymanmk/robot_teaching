@@ -56,7 +56,7 @@ import numpy as np
 from .backend.base import ArmBackend
 from .config import TeachingConfig, resolve_vector
 from .model import Pose, RobotModel
-from .observer import MomentumObserver
+from .observer import LocalGainObserver, MomentumObserver
 from .planning import Trajectory
 from .ripple import RippleMap
 
@@ -202,7 +202,7 @@ class TeachController:
         fd = cfg.free_drive
         self.rate = float(cfg.control.rate or backend.rate)
 
-        self._observer: MomentumObserver | None = None
+        self._observer: MomentumObserver | LocalGainObserver | None = None
         self._load_tuning(cfg)      # gains, tau_scale, friction, observer, ripple tables (see reload_gains)
         # Which terms playback feeds forward: runtime state, set from the YAML at start-up and
         # switched with set_feedforward (reload_gains leaves it alone). Each term's weight ramps
@@ -430,8 +430,13 @@ class TeachController:
         ob = cfg.observer
         obs_bandwidth = resolve_vector(ob.bandwidth, n, "observer.bandwidth")
         obs_clip, obs_torque = float(ob.max_torque), str(ob.torque).strip().lower()
+        obs_type, obs_beta = str(ob.type).strip().lower(), float(ob.beta)
+        if obs_type not in ("momentum", "ndob"):
+            raise ValueError("observer.type must be 'momentum' or 'ndob'")
         if np.any(~np.isfinite(obs_bandwidth)) or np.any(obs_bandwidth <= 0.0) or obs_clip < 0.0:
             raise ValueError("observer.bandwidth must be positive and observer.max_torque not negative")
+        if not (np.isfinite(obs_beta) and obs_beta > 0.0):
+            raise ValueError("observer.beta must be positive")
         if obs_torque not in ("measured", "commanded"):
             raise ValueError("observer.torque must be 'measured' or 'commanded'")
         rp = cfg.ripple
@@ -444,11 +449,22 @@ class TeachController:
         # Everything is validated: apply. The observer's model is the one the feed-forward uses
         # (the scaled gravity and the armature); it raises on a value it cannot take, before
         # anything else has changed.
-        if self._observer is None:
-            self._observer = MomentumObserver(self.model, obs_bandwidth, armature=armature, gravity_scale=tau_scale)
+        cls = MomentumObserver if obs_type == "momentum" else LocalGainObserver
+        if type(self._observer) is not cls:
+            # The first load, or observer.type changed: a new observer, which takes over the
+            # estimate of the one it replaces and carries on from it.
+            held = None if self._observer is None else self._observer.estimate
+            self._observer = cls(self.model, obs_bandwidth if cls is MomentumObserver else obs_beta,
+                                 armature=armature, gravity_scale=tau_scale)
+            if held is not None:
+                self._observer.hold(held)
         else:
             self._observer.configure(armature=armature, gravity_scale=tau_scale)
-            self._observer.set_bandwidth(obs_bandwidth)
+            if cls is MomentumObserver:
+                self._observer.set_bandwidth(obs_bandwidth)
+            else:
+                self._observer.set_beta(obs_beta)
+        self._obs_type, self._obs_beta = obs_type, obs_beta
         self._obs_bandwidth, self._obs_clip, self._obs_torque = obs_bandwidth, obs_clip, obs_torque
         self._ripple, self._ripple_lead, self._ripple_v0, self._ripple_clip = ripple, ripple_lead, ripple_v0, ripple_clip
         self._tau_scale, self._free_kp, self._free_kd = tau_scale, free_kp, free_kd
@@ -463,7 +479,7 @@ class TeachController:
         """Re-read the tuning parameters from ``cfg`` and the backend and apply them, no restart needed.
 
         Covers the hold, free-drive and gripper gains, ``free_drive.tau_scale``, the friction
-        feed-forward, the observer's bandwidth, clip and torque input, the ripple tables (the
+        feed-forward, the observer's type, bandwidth or beta, clip and torque input, the ripple tables (the
         file is read again) and, since the new config replaces the old one, the free-drive thresholds. In hold or free drive the mode's new gains fade in over
         ``free_drive.transition_duration`` so stiffness never jumps; disconnected or disabled
         they are stored for the next hold. Refused during playback. Limits, jog steps and the
@@ -497,8 +513,8 @@ class TeachController:
                 "friction": {"coulomb": self._coulomb.tolist(), "velocity_scale": self._friction_v0},
                 "feedforward": {**self._ff_on, "inertia_scale": self._ff_scale, "armature": self._armature.tolist(),
                                 "max_torque": self._ff_clip},
-                "observer": {"bandwidth": self._obs_bandwidth.tolist(), "max_torque": self._obs_clip,
-                             "torque": self._obs_torque},
+                "observer": {"type": self._obs_type, "bandwidth": self._obs_bandwidth.tolist(),
+                             "beta": self._obs_beta, "max_torque": self._obs_clip, "torque": self._obs_torque},
                 "ripple": {"joints": [f"J{j + 1}" for j in sorted(self._ripple.tables)],
                            "lead_time": self._ripple_lead, "velocity_scale": self._ripple_v0,
                            "max_torque": self._ripple_clip},
@@ -509,11 +525,13 @@ class TeachController:
     def _gains_summary(self) -> str:
         def vec(a) -> str:
             return "[" + " ".join(f"{x:g}" for x in np.asarray(a).reshape(-1)) + "]"
+        observer = (f"momentum observer {vec(self._obs_bandwidth)} Hz" if self._obs_type == "momentum"
+                    else f"ndob observer beta {self._obs_beta:g} rad/s")
         return (f"hold kp {vec(self._hold_kp)} kd {vec(self._hold_kd)}; "
                 f"free drive kp {self._free_kp[0]:g} kd {self._free_kd[0]:g}; "
                 f"gravity tau_scale {vec(self._tau_scale)}; "
                 f"friction {vec(self._coulomb)} N·m; inertia feed-forward x{self._ff_scale:g} "
-                f"armature {vec(self._armature)}; observer {vec(self._obs_bandwidth)} Hz, "
+                f"armature {vec(self._armature)}; {observer}, "
                 f"±{self._obs_clip:g} N·m, {self._obs_torque} torque; "
                 f"ripple table: {self._ripple.describe()}; "
                 f"gripper kp {self._gripper_kp:g} kd {self._gripper_kd:g}; "

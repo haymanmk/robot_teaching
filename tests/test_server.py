@@ -67,6 +67,7 @@ def test_feedforward_switches(client, cfg):
         "joints": [], "lead_time": cfg.ripple.lead_time, "velocity_scale": cfg.ripple.velocity_scale,
         "max_torque": cfg.ripple.max_torque}
     assert client.get("/api/gains").json()["observer"] == {
+        "type": "momentum", "beta": cfg.observer.beta,
         "bandwidth": resolve_vector(cfg.observer.bandwidth, 6, "bandwidth").tolist(),
         "max_torque": float(cfg.observer.max_torque), "torque": cfg.observer.torque}
 

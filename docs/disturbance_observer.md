@@ -174,7 +174,8 @@ $J_a\,\ddot q$ = 0.01 × 5.8.
 
 ### The module
 
-`src/robot_teaching/observer.py` has both forms behind one interface:
+`src/robot_teaching/observer.py` has both forms behind one interface, and a third,
+`LocalGainObserver` (below):
 
 ```python
 from robot_teaching.model import RobotModel
@@ -197,6 +198,25 @@ print(paper.poles([0.0, 0.7, 1.1, 0.0, 0.0, 0.0]).real)          # 12 to 16 800 
   read this tick, or the command sent at the previous tick.
 - `ConstantGainObserver` uses a backward-Euler update, so its fast poles stay stable.
 
+`LocalGainObserver(model, beta)` is the paper's observer with its scalar gain taken where the
+arm is: $y(q, \dot q) = \zeta/2 + \beta\,\sigma$ with $\sigma$ the largest eigenvalue of
+$\hat M(q)$ and $\zeta = \lVert \hat C + \hat C^T \rVert$ at this tick, instead of their
+bounds over the workspace. It was written by hand in `analysis/ndob_arm_playground.py` first.
+
+- The poles are $y$ over the eigenvalues of $\hat M(q)$: the slowest is $\beta + \zeta/2\sigma$,
+  so `beta` is the slowest rate in every pose. The constant gain keeps that rate only where
+  the inertia is largest and is faster, and noisier, everywhere else: on the short strokes
+  of the playground the local gain is 10.5 to 13.3 N·m·s/rad at $\beta = 25$, the workspace
+  bound 26.6. The spread between the joints stays: it is that of $\hat M$.
+- The velocity noise reaches the estimate as $y$ times that noise, unfiltered ($p = y\,\dot q$):
+  0.02 rad/s of noise is 0.24 N·m at $y = 12$.
+- The derivation takes $y$ as constant. Where it changes between two ticks, $z$ is moved so
+  that the estimate does not ($z \leftarrow \hat\tau_d - y_{new}\,\dot q_{prev}$). Without
+  that, each change adds $\Delta y \cdot \dot q$ to the estimate: 0.12 N·m on J3 of an exact
+  model swinging 0.3 rad at 0.7 Hz, against 0.016 N·m with it.
+- `set_beta` changes the rate without a step in the estimate; `hold(estimate)` starts an
+  observer from the estimate of another.
+
 `tests/test_observer.py` runs them on `SimBackend`, 500 Hz, about the L pose, with the
 simulator's hold gains and gravity fed forward:
 
@@ -217,8 +237,11 @@ and its torque signal (section 5).
 
 ### In the controller
 
-`TeachController` owns a `MomentumObserver` and advances it at the start of every tick while
-the motors are enabled, with the controller's own filtered velocity estimate.
+`TeachController` owns one observer, a `MomentumObserver` or, with `observer.type: ndob`, a
+`LocalGainObserver` with the rate `observer.beta`, and advances it at the start of every tick
+while the motors are enabled, with the controller's own filtered velocity estimate. A gains
+reload that changes the type replaces the observer; the new one starts from the estimate of
+the old. What follows holds for both.
 
 - **Its model is the feed-forward's**: `free_drive.tau_scale × g(q)` and
   `feedforward.armature`. With the URDF's unscaled gravity the observer would report the

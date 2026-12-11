@@ -239,7 +239,7 @@ the taught configuration (otherwise the planner refuses and suggests a joint mov
 | `hold` | stiff gains (null = the vendor's per-joint MIT gains) |
 | `friction` | Coulomb friction per joint (N·m) fed forward during playback with the sign of the commanded velocity, so slow joints do not stick and slip; applied while `feedforward.friction` is on, 0 disables a joint |
 | `feedforward` | the start-up state of the five feed-forward terms, `gravity` / `friction` / `inertia` / `observer` / `ripple` (default: gravity only), and the inverse-dynamics term: `inertia_scale`, per-joint `armature` (rotor inertia × gear ratio², kg·m², which the URDF lacks), `max_torque` clip |
-| `observer` | the disturbance observer: `bandwidth` of the estimate (Hz, scalar or per joint), `max_torque` clip of its compensation, and `torque`, what it takes as the applied torque (`measured` or `commanded`) |
+| `observer` | the disturbance observer: its `type` (`momentum` or `ndob`), the `bandwidth` of the momentum observer's estimate (Hz, scalar or per joint), the `beta` of the ndob (rad/s, its slowest convergence rate), `max_torque` clip of its compensation, and `torque`, what it takes as the applied torque (`measured` or `commanded`) |
 | `ripple` | the ripple feed-forward: `file` with the tables (written by `robot-teaching ripple-fit`, beside this file, default `ripple.local.yaml`), `lead_time` by which the table is read ahead of the measured angle, `velocity_scale` of the blend between its two directions, `max_torque` clip |
 | `jog` | step sizes offered in the UI, jog speed, max joint jump accepted from a Cartesian IK step |
 | `gripper` | closed / open motor positions (rad), settle time, gains |
@@ -318,6 +318,21 @@ tracking error of the test program from 9.9 to 4.3 mrad at the shipped 2 Hz, and
 with the switch off first: it should be smooth and of the size of the friction. If it is
 noisy, lower `observer.bandwidth`. `docs/disturbance_observer.md` has the derivation, the
 tests and the first recordings on the arm.
+
+`observer.type` chooses between two observers, and **Reload gains** switches between them
+with the arm enabled: the new one carries on from the estimate of the old.
+
+* `momentum` (the default): every joint follows its disturbance with the corner frequency
+  `observer.bandwidth`, in every pose.
+* `ndob`: the nonlinear disturbance observer of Mohammadi et al. with its scalar gain worked
+  out at the pose the arm is in. `observer.beta` (rad/s) is its slowest convergence rate,
+  that of the direction with the most inertia; the wrist joints, with little inertia behind
+  them, converge a hundred to a thousand times faster, and their estimate is close to unfiltered. With
+  the switch on, the simulator shows what follows from that: at rest the compensation of J5
+  and J6 moves about inside their friction band (0.26 N·m RMS on J6 at `beta: 30`). Look at
+  the estimate of every joint in the scope before switching it on, and raise
+  `feedforward.armature` if the wrist is noisy: it is part of this observer's inertia.
+  `analysis/ndob_arm_playground.py` runs it on the simulated arm, with measurement noise.
 
 **Ripple feed-forward.** A fifth switch, **ripple** (`feedforward.ripple`, or
 `{"ripple": true}` to `POST /api/feedforward`), adds a torque read from a table of the joint

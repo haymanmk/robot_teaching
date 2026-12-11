@@ -106,9 +106,16 @@ observer:
   # disturbance is your hand. Look at the estimate in the scope before switching it on:
   # it should be smooth and of the size of the friction. docs/disturbance_observer.md has
   # the background. Reloadable with the gains.
-  bandwidth: 2.0         # Hz, corner of the estimate, scalar or one value per joint. Higher
-                         # rejects faster and passes more velocity noise; the velocity
+  type: momentum         # which observer: `momentum`, the generalized momentum observer (every
+                         # joint has the `bandwidth` below in every pose), or `ndob`, the
+                         # nonlinear disturbance observer of Mohammadi et al. with its gain
+                         # worked out at the pose the arm is in (its rate is `beta` below)
+  bandwidth: 2.0         # Hz, momentum only: corner of the estimate, scalar or one value per
+                         # joint. Higher rejects faster and passes more velocity noise; the velocity
                          # filter (free_drive.velocity_filter_time_constant, ~5 Hz) is the ceiling.
+  beta: 25.0             # rad/s, ndob only: the slowest convergence rate of the estimate (the
+                         # joints with less inertia behind them converge faster). Higher rejects
+                         # faster; the velocity noise in the estimate grows in proportion.
   max_torque: 2.0        # N·m, the most the compensation may add per joint
   torque: measured       # what the observer takes as the applied torque: `measured`, the
                          # motors' report (the command where a motor reports none), or

@@ -7,7 +7,7 @@ With the model the controller has, ``M̂(q)`` (URDF plus ``armature``) and
 
 where ``τ`` is the motor torque and ``τ_d`` lumps everything else: an external push, minus
 friction, minus every error of the model. An observer estimates ``τ_d`` from the joint
-positions, the joint velocities and the applied torque, without measuring acceleration. Two
+positions, the joint velocities and the applied torque, without measuring acceleration. Three
 forms are here, with the same interface (docs/disturbance_observer.md has the derivation and
 the reasons for preferring the first on this arm):
 
@@ -17,6 +17,9 @@ the reasons for preferring the first on this arm):
   (2012) with a constant gain matrix ``Y``, kept for comparison. Its poles are the
   eigenvalues of ``Y M̂(q)⁻¹`` and move with the pose. :func:`inertia_bounds` and
   :func:`paper_gain` give that paper's design constants and its scalar gain.
+* :class:`LocalGainObserver`: the same observer with that scalar gain worked out at the pose
+  the arm is in rather than as a bound over the workspace, so its slowest pole is the rate
+  ``beta`` it was given in every pose.
 
 Call :meth:`update` once per control tick. Its torque argument is the torque the motors
 applied *since the previous call*: for a commanded torque, the value sent at the previous
@@ -37,7 +40,7 @@ from .model import RobotModel
 
 
 class _Observer:
-    """State and model terms the two forms share."""
+    """State and model terms the forms share."""
 
     def __init__(self, model: RobotModel, armature: np.ndarray | float | None = None, max_dt: float = 0.1,
                  gravity_scale: np.ndarray | float | None = None):
@@ -77,6 +80,15 @@ class _Observer:
         """Forget the state: the next update starts again from a zero estimate."""
         self._z = None
         self._estimate = np.zeros(self.n)
+
+    def hold(self, estimate: np.ndarray) -> None:
+        """Start again from this estimate (N·m per joint) instead of from zero: the next update
+        only initialises on it. For an observer that takes over from another."""
+        e = np.asarray(estimate, dtype=float).reshape(-1)
+        if e.shape != (self.n,) or not np.all(np.isfinite(e)):
+            raise ValueError(f"the estimate needs {self.n} finite entries")
+        self.reset()
+        self._estimate = e.copy()
 
     def _mass(self, q: np.ndarray) -> np.ndarray:
         return self.model.mass_matrix(q) + np.diag(self.armature)
@@ -195,6 +207,85 @@ class ConstantGainObserver(_Observer):
             self._z = np.linalg.solve(np.eye(self.n) + dt * Lm, self._z + dt * Lm @ (0.5 * (s0 + s) - tau))
         self._prev = (L, s)
         self._estimate = self._z + yv
+        return self._estimate.copy()
+
+
+class LocalGainObserver(_Observer):
+    """The observer of Mohammadi et al. (2012) with its scalar gain taken at the current state.
+
+        z' = −L z + L (N̂(q, q̇) − τ − y q̇),     τ̂_d = z + y q̇,     L = y M̂(q)⁻¹
+
+        y(q, q̇) = ζ/2 + β σ,     σ = largest eigenvalue of M̂(q),     ζ = ‖dM̂/dt‖ = ‖Ĉ + Ĉᵀ‖
+
+    This is the paper's analytical gain (:func:`paper_gain`), with σ and ζ read at the pose and
+    velocity of the tick instead of as bounds over the workspace. The poles are the
+    eigenvalues of ``L``, ``y`` over those of ``M̂``: the slowest is ``β + ζ / 2σ``, so
+    ``beta`` (rad/s) is the slowest convergence rate in every pose, where the constant gain
+    keeps it only in the pose of the largest inertia and is faster, and noisier, elsewhere.
+    The velocity noise reaches the estimate as ``y`` times that noise, unfiltered.
+
+    The derivation takes ``y`` as constant, and here it changes from tick to tick. Left alone,
+    each change would move the estimate by ``Δy · q̇`` (0.1 N·m on a joint swinging 0.3 rad at
+    0.7 Hz). So the gain is taken as constant over a tick and, where it changes, ``z`` is
+    moved to keep the estimate: the estimate is continuous, and the observer over each tick is
+    the paper's.
+
+    The update is implicit (backward Euler), since the fastest poles are far above the
+    control rate.
+    """
+
+    def __init__(self, model: RobotModel, beta: float = 25.0,
+                 armature: np.ndarray | float | None = None, max_dt: float = 0.1,
+                 gravity_scale: np.ndarray | float | None = None):
+        super().__init__(model, armature, max_dt, gravity_scale)
+        self._qd_prev: np.ndarray | None = None       # q̇ of the last update
+        self.set_beta(beta)
+
+    def set_beta(self, beta: float) -> None:
+        """Change the convergence rate. The estimate carries on from where it is."""
+        beta = float(beta)
+        if not (np.isfinite(beta) and beta > 0.0):
+            raise ValueError("beta must be positive")
+        self.beta = beta                              # z is rebuilt from the estimate at every update
+
+    def reset(self) -> None:
+        super().reset()
+        self._qd_prev = None
+
+    def _gain(self, M: np.ndarray, C: np.ndarray) -> float:
+        """``y`` for the inertia matrix ``M`` and the Coriolis matrix ``C``."""
+        sigma = float(np.linalg.eigvalsh(M)[-1])
+        zeta = float(np.abs(np.linalg.eigvalsh(C + C.T)).max())          # dM/dt = C + Cᵀ
+        return 0.5 * zeta + self.beta * sigma
+
+    def gain(self, q: np.ndarray, qd: np.ndarray) -> float:
+        """The scalar gain ``y`` at this pose and velocity, N·m·s/rad."""
+        q, qd = np.asarray(q, dtype=float), np.asarray(qd, dtype=float)
+        return self._gain(self._mass(q), self.model.coriolis_matrix(q, qd))
+
+    def poles(self, q: np.ndarray, qd: np.ndarray | None = None) -> np.ndarray:
+        """Eigenvalues of ``L`` in rad/s, slowest first: the observer's poles at this state."""
+        q = np.asarray(q, dtype=float)
+        qd = np.zeros(self.n) if qd is None else np.asarray(qd, dtype=float)
+        M = self._mass(q)
+        return self._gain(M, self.model.coriolis_matrix(q, qd)) / np.linalg.eigvalsh(M)[::-1]
+
+    def update(self, q, qd, tau, dt: float) -> np.ndarray:
+        """Advance by one tick of ``dt`` seconds; ``tau`` is the torque applied during it."""
+        q, qd, tau = self._inputs(q, qd, tau)
+        M, C = self._mass(q), self.model.coriolis_matrix(q, qd)
+        y = self._gain(M, C)
+        p = y * qd
+        if self._z is None or not (0.0 < dt <= self.max_dt):
+            # First call, or a gap too long to integrate over: restart from the estimate held.
+            self._z = self._estimate - p
+        else:
+            z = self._estimate - y * self._qd_prev           # the estimate held, under this tick's gain
+            L = y * np.linalg.inv(M)
+            N = C @ qd + self._gravity(q)
+            self._z = np.linalg.solve(np.eye(self.n) + dt * L, z + dt * L @ (N - tau - p))
+        self._qd_prev = qd.copy()
+        self._estimate = self._z + p
         return self._estimate.copy()
 
 

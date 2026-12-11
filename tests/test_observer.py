@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 
 from robot_teaching.backend.sim import SimBackend
-from robot_teaching.observer import ConstantGainObserver, MomentumObserver, inertia_bounds, paper_gain
+from robot_teaching.observer import (ConstantGainObserver, LocalGainObserver, MomentumObserver, inertia_bounds,
+                                     paper_gain)
 
 from conftest import L_POSE
 
@@ -199,3 +200,82 @@ def test_constant_gain_converges_but_its_poles_spread_with_the_inertia(model, li
     assert rise_time(t, est, 1, PUSH[1]) > 10 * rise_time(t, est, 5, PUSH[5]), "shoulder far slower than the wrist"
     t, est, _ = run(model, ConstantGainObserver(model, y), amplitude=0.3)
     assert np.abs(est[t > 0.3]).max() < 0.1
+
+
+# ── the same observer with its gain taken at the current pose ──────────────────────────────
+
+def test_local_gain_is_the_paper_gain_at_the_pose(model):
+    obs = LocalGainObserver(model, 20.0)
+    qd = np.array([0.5, -0.8, 0.6, 1.0, -1.0, 1.5])
+    M, C = model.mass_matrix(L_POSE), model.coriolis_matrix(L_POSE, qd)
+    sigma, zeta = np.linalg.eigvalsh(M)[-1], np.linalg.norm(C + C.T, 2)
+    assert obs.gain(L_POSE, qd) == pytest.approx(0.5 * zeta + 20.0 * sigma)
+    assert obs.gain(L_POSE, np.zeros(6)) == pytest.approx(20.0 * sigma), "at rest the inertia does not change"
+    poles = obs.poles(L_POSE)
+    assert poles[0] == pytest.approx(20.0), "the slowest pole is beta, in this pose"
+    assert obs.poles(np.zeros(6))[0] == pytest.approx(20.0), "and in any other"
+    assert poles[-1] > 2.0 * RATE, "the fastest is beyond what a 500 Hz loop can integrate explicitly"
+    assert np.all(np.diff(obs.poles(L_POSE, qd)) >= 0.0) and obs.poles(L_POSE, qd)[0] > 20.0
+
+
+def test_local_gain_first_update_initialises_and_returns_zero(model):
+    obs = LocalGainObserver(model, 20.0)
+    assert np.allclose(obs.estimate, 0.0)
+    out = obs.update(L_POSE, np.full(6, 0.5), np.ones(6), 0.002)
+    assert np.allclose(out, 0.0) and np.allclose(obs.estimate, 0.0)
+
+
+def test_local_gain_reads_zero_on_an_exact_model_and_finds_a_push(model):
+    t, est, _ = run(model, LocalGainObserver(model, 20.0), amplitude=0.3)
+    assert np.abs(est[t > 0.3]).max() < 0.03
+    t, est, _ = run(model, LocalGainObserver(model, 20.0), push=PUSH)
+    assert np.allclose(at(t, est, 1.4), PUSH, atol=0.01), "settles on the push"
+    assert np.allclose(est[-1], 0.0, atol=0.01), "and returns to zero when it ends"
+    assert rise_time(t, est, 1, PUSH[1]) < 1.5 / 20.0, "the shoulder is no slower than 1 / beta"
+    assert rise_time(t, est, 1, PUSH[1]) > 5 * rise_time(t, est, 5, PUSH[5]), "the wrist is far faster"
+    t, est, _ = run(model, LocalGainObserver(model, 20.0), amplitude=0.3, push=PUSH, jitter=True)
+    assert np.allclose(at(t, est, 1.4), PUSH, atol=0.06), "while the arm moves, with loop jitter"
+
+
+def test_local_gain_uses_the_armature_and_the_gravity_scale(model):
+    obs = LocalGainObserver(model, 20.0, armature=0.02, gravity_scale=[1.0, 1.1, 1.1, 1.0, 1.0, 1.0])
+    assert obs.gain(L_POSE, np.zeros(6)) == pytest.approx(20.0 * (np.linalg.eigvalsh(model.mass_matrix(L_POSE))[-1] + 0.02),
+                                                         rel=0.02)
+    g = model.gravity(L_POSE)
+    obs.update(L_POSE, np.zeros(6), g, 0.002)
+    for _ in range(1000):                              # the motors hold with the unscaled gravity torque
+        est = obs.update(L_POSE, np.zeros(6), g, 0.002)
+    assert np.allclose(est, obs.gravity_scale * g - g, atol=1e-3), "the scaled model calls the difference a disturbance"
+
+
+def test_local_gain_holds_over_a_gap_and_keeps_the_estimate_when_beta_changes(model):
+    obs = LocalGainObserver(model, 20.0, max_dt=0.1)
+    g, qd = model.gravity(L_POSE), np.full(6, 0.2)
+    short = np.array([0.3, 1.0, -0.5, 0.1, 0.1, 0.02])
+    tau = g + model.coriolis_matrix(L_POSE, qd) @ qd - short       # steady velocity, the motors `short` of the model
+    obs.update(L_POSE, qd, tau, 0.002)
+    for _ in range(1000):
+        obs.update(L_POSE, qd, tau, 0.002)
+    before = obs.estimate
+    assert np.allclose(before, short, atol=1e-3)
+    assert np.allclose(obs.update(L_POSE, qd, np.zeros(6), 5.0), before), "no integration over a stall"
+    obs.set_beta(60.0)
+    assert np.allclose(obs.estimate, before)
+    assert np.allclose(obs.update(L_POSE, qd, tau, 0.002), before, atol=1e-3), "no step when the gain changes"
+    obs.hold(np.full(6, 0.4))
+    assert np.allclose(obs.update(L_POSE, qd, tau, 0.002), 0.4), "an estimate taken over is where it starts"
+    obs.reset()
+    assert np.allclose(obs.estimate, 0.0)
+
+
+def test_local_gain_bad_arguments_are_rejected(model):
+    for beta in (0.0, -5.0, np.inf):
+        with pytest.raises(ValueError):
+            LocalGainObserver(model, beta)
+    obs = LocalGainObserver(model, 20.0)
+    with pytest.raises(ValueError):
+        obs.set_beta(0.0)
+    with pytest.raises(ValueError):
+        obs.update(np.zeros(3), np.zeros(6), np.zeros(6), 0.002)
+    with pytest.raises(ValueError):
+        obs.hold(np.zeros(3))
